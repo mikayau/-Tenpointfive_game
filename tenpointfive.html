@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <title>十點半撲克牌遊戲（多回合）</title>
+  <style>
+    body { font-family: sans-serif; margin: 20px; background: #f6f6fa; }
+    .card { display: inline-block; border: 1px solid #333; border-radius: 6px; width: 36px; height: 54px; text-align: center;
+      font-size: 22px; margin: 2px; background: #fff; vertical-align: middle; }
+    .hidden { background: #ccc; color: #ccc; }
+    .player { margin-bottom: 15px; }
+    .token { color: #0a7; font-weight: bold; }
+    .winner { color: #17c; font-weight: bold; }
+    .loser { color: #c22; font-weight: bold; }
+    .center { text-align: center; }
+    button { margin: 4px; }
+  </style>
+</head>
+
+<body>
+  <!-- 網頁內容 -->
+  <h1>十點半撲克牌遊戲（多回合版）</h1>
+  <!-- 設定玩家名稱、起始代幣、競投封頂等參數，然後開始遊戲。每回合玩家競投牌，最終計算點數並決定勝家。 -->
+  <div id="setup">
+    玩家名稱（以逗號分隔）:<br>
+    <input id="names" value="阿明,小美,阿強" size="30"><br>
+    每人起始代幣：<input id="tokens" type="number" value="30" min="1" style="width:60px"> &nbsp;
+    每回合競投封頂（最大）: <input id="maxbid" type="number" value="8" min="1" style="width:60px"><br>
+    總回合數：<input id="totalRounds" type="number" value="5" min="1" style="width:60px">
+    <br>
+    <!-- 新增：輸方付贏家設定 -->
+    <label><input id="extraPayEnable" type="checkbox" checked> 輸方需付贏家額外代幣</label>
+    每位輸方金額：<input id="extraPayAmount" type="number" value="5" min="0" style="width:60px">（若多位贏家會平均分配）
+    <br><br>
+    <button id="startBtn">開始遊戲</button>
+    <br><br>
+    <h2>遊戲規則</h2>
+    <p>基本規則：<br>
+    發牌：由莊家開始發牌，輪流發給閒張第一張，莊家停牌後，系統再給閒家發牌。 <br>
+    要牌：玩家可以依照自己底牌的點數選擇是否要牌，最多可以要4張。 <br>
+    點牌：A、2、3、4、5、6、7、9、10，其中A為1點其他牌為本身的點數。 <br>
+    人牌：大小王、J、Q、K被稱為“人牌”，都算做半點。 <br>
+    爆牌：當玩家的點數超過10.5點時，稱為“爆牌”，該玩家輸掉本局。 <br>
+    競投：每回合玩家可以競投一張牌，競投時需要輸入競投金額，若競投成功則扣除相應代幣並獲得該牌。 <br>
+    結算：每回合結束後，系統會計算每位玩家的總點數，並決定勝家與輸家,輸家需支付贏家額外代幣。 <br>
+    遊戲結束：當所有回合結束後，系統會顯示最終結算結果，包括每位玩家的剩餘代幣、勝場和輸場。</p>
+  </div>
+  <div id="game" style="display:none"></div>
+
+<script>
+// 撲克遊戲邏輯
+const SUITS = ['♠','♥','♦','♣']; // 花色
+// 定義牌值，A=1, 2-10=本身點數
+const VALUES = [
+  {display:'A', value:1},
+  {display:'2', value:2},
+  {display:'3', value:3},
+  {display:'4', value:4},
+  {display:'5', value:5},
+  {display:'6', value:6},
+  {display:'7', value:7},
+  {display:'8', value:8},
+  {display:'9', value:9},
+  {display:'10', value:10},
+  {display:'J', value:0.5},
+  {display:'Q', value:0.5},
+  {display:'K', value:0.5},
+];
+let state = null; // 遊戲狀態
+// 每個玩家的底牌顯示狀態
+let showHand = []; // 控制每個玩家的底牌是否顯示
+
+// 洗牌函數
+function shuffle(arr) {
+  for(let i=arr.length-1;i>0;i--) {
+    const j = Math.floor(Math.random()*(i+1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+}
+
+// 抽牌函數，從牌堆中抽出一張牌
+function drawCard(deck) { return deck.pop(); }
+
+function makeDeck() {
+  let d = [];
+  for(const s of SUITS) for(const v of VALUES)
+    d.push({ suit:s, display:v.display, value:v.value, revealed:false });
+  shuffle(d);
+  return d;
+}
+
+function startGame() {
+  const names = document.getElementById('names').value.split(',').map(s=>s.trim()).filter(Boolean);
+  const startTokens = Math.max(1, parseInt(document.getElementById('tokens').value));
+  const maxBid = Math.max(1, parseInt(document.getElementById('maxbid').value));
+  const totalRounds = Math.max(1, parseInt(document.getElementById('totalRounds').value));
+  if(names.length<2 || names.length>8) { alert("玩家需2-8位"); return; }
+  // 讀取額外支付設定
+  const extraEnabled = !!document.getElementById('extraPayEnable').checked;
+  const extraAmount = Math.max(0, parseInt(document.getElementById('extraPayAmount').value) || 0);
+  let players = names.map((name, i) => ({
+    name, tokens:startTokens, hand:[], extra:[], bids:[], total:0, busted:false, loseCount:0, winCount:0
+  }));
+  state = {
+    players,
+    roundNum: 1,
+    totalRounds,
+    phase: 'init',
+    maxBid,
+    winners: [],
+    losers: {nobid:[], busted:[], lowest:[]},
+    highestBid: 0,
+    bids: [],
+    table: [],
+    deck: [],
+    round: 0,
+    // 新增狀態欄位
+    extraPayEnabled: extraEnabled,
+    extraPayAmount: extraAmount
+  };
+  // 顯示遊戲畫面並隱藏設定區
+  document.getElementById('setup').style.display = 'none';
+  document.getElementById('game').style.display = '';
+  showHand = Array(players.length).fill(false);
+  startRound();
+}
+
+function startRound() {
+  let g = state;
+  g.deck = makeDeck();
+  g.table = [];
+  g.players.forEach(p=>{
+    p.hand = [drawCard(g.deck)];
+    p.extra = [];
+    p.bids = [];
+    p.total = 0;
+    p.busted = false;
+  });
+  for(let i=0;i<g.players.length+1;i++) g.table.push(drawCard(g.deck));
+  g.phase = 'bidding';
+  g.round = 0;
+  g.bids = Array(g.players.length).fill(0);
+  g.highestBid = 0;
+  g.winners = [];
+  g.losers = {nobid:[], busted:[], lowest:[]};
+  showHand = Array(g.players.length).fill(false);
+  // 初始化每回合的交易紀錄
+  g.lastTransactions = [];
+  render();
+}
+
+function renderCard(card, hide) {
+  return `<div class="card${hide?' hidden':''}">${hide?'🂠':card.display+card.suit}</div>`;
+}
+
+function render() {
+  const g = state;
+  let html = '';
+  html += `<div>第 <b>${g.roundNum}</b> / <b>${g.totalRounds}</b> 回合</div>`;
+  html += `<div>枱面牌：</div>`;
+  html += g.table.map((c,i)=>renderCard(c, !c.revealed)).join('');
+  html += `<hr>`;
+  g.players.forEach((p,idx)=>{
+    html += `<div class="player">`;
+    html += `<b>${p.name}</b> `;
+    html += `<span class="token">代幣:${p.tokens}</span> `;
+    if(g.phase==='bidding') {
+      html += `<br>底牌: `;
+      html += renderCard(p.hand[0], !showHand[idx]);
+      // 若代幣不足，顯示已出局並不顯示顯示底牌按鈕
+      if(p.tokens<=0) {
+        html += ` <span class="loser">已無代幣（出局）</span>`;
+      } else {
+        html += ` <button onclick="toggleHand(${idx})">${showHand[idx]?'隱藏':'顯示'}底牌</button>`;
+      }
+    } else {
+      html += `<br>底牌: ${renderCard(p.hand[0],false)}`;
+    }
+    if(p.extra.length>0) {
+      html += `&nbsp; | 競投牌:${p.extra.map(c=>renderCard(c,false)).join('')}`;
+    }
+    if(g.phase==='bidding') {
+      // 若代幣不足則顯示不可競投，否則顯示可輸入的競投欄
+      if(p.tokens<=0) {
+        html += `<br><span class="loser">無法競投（代幣不足）</span>`;
+      } else {
+        html += `<br>本輪競投: <input type="number" min="0" max="${g.maxBid}" value="${g.bids[idx]}" style="width:50px" oninput="updateBid(${idx},this.value)">`;
+      }
+    }
+    if(g.phase==='result' || g.phase==='gameover') {
+      html += `<br>總點數: <b>${p.total}${p.busted?'（爆）':''}</b>`;
+      if(g.winners.includes(idx)) html += ' <span class="winner">[勝]</span>';
+      if(g.losers.nobid.includes(idx)) html += ' <span class="loser">[無bid]</span>';
+      if(g.losers.busted.includes(idx)) html += ' <span class="loser">[爆]</span>';
+      if(g.losers.lowest.includes(idx)) html += ' <span class="loser">[最細]</span>';
+    }
+    if(g.phase==='gameover') {
+      html += `<br>勝場:${p.winCount} 輸場:${p.loseCount}`;
+    }
+    html += `</div>`;
+  });
+  if(g.phase==='bidding') {
+    html += `<div class="center"><button onclick="finishBidding()">完成本輪競投</button></div>`;
+    html += `<div>本輪競投封頂：<b>${g.maxBid}</b>，請所有人輸入競投數字（0~${g.maxBid}）</div>`;
+    html += `<div>本輪正在競投的牌：${renderCard(g.table[g.round],false)}</div>`;
+  }
+  if(g.phase==='reveal') {
+    html += `<div class="center"><button onclick="revealResult()">揭曉結果</button></div>`;
+  }
+  if(g.phase==='result') {
+    html += `<hr><b>本回合結果：</b><br>`;
+    // 不再顯示或計算 bid 相關罰款，僅顯示勝家與額外支付設定
+    if(g.winners.length>0){
+      html += `有贏家: ${g.winners.map(i=>g.players[i].name).join(', ')}<br>`;
+      if(g.extraPayEnabled) {
+        html += `輸方需額外付給贏家每位合計 <b>${g.extraPayAmount}</b> 代幣（若多位贏家則平均分配）<br>`;
+      }
+    } else {
+      html += `本回合無勝家<br>`;
+    }
+    // 顯示交易紀錄
+    if(g.lastTransactions && g.lastTransactions.length>0){
+      html += `<br><b>交易紀錄：</b><br><ul>`;
+      g.lastTransactions.forEach(t=>{ html += `<li>${t}</li>`; });
+      html += `</ul>`;
+    }
+    if(g.roundNum < g.totalRounds) {
+      html += `<br><button onclick="nextRound()">下一回合</button>`;
+    } else {
+      html += `<br><button onclick="gameOver()">顯示最終結算</button>`;
+    }
+  }
+  if(g.phase==='gameover') {
+    html += `<hr><b>遊戲結束！最終結算：</b><br>`;
+    html += `<table border="1" cellpadding="3"><tr><th>玩家</th><th>剩餘代幣</th><th>勝場</th><th>輸場</th></tr>`;
+    g.players.forEach(p=>{
+      html += `<tr><td>${p.name}</td><td>${p.tokens}</td><td>${p.winCount}</td><td>${p.loseCount}</td></tr>`;
+    });
+    html += `</table>`;
+    let maxTokens = Math.max(...g.players.map(p=>p.tokens));
+    let winners = g.players.filter(p=>p.tokens===maxTokens);
+    html += `<br>最終勝利（最多代幣）: <span class="winner">${winners.map(p=>p.name).join(', ')}</span><br>`;
+    html += `<br><button onclick="restart()">重新開始</button>`;
+  }
+  document.getElementById('game').innerHTML = html;
+}
+
+function toggleHand(idx) {
+  showHand[idx] = !showHand[idx];
+  render();
+}
+
+function updateBid(idx, val) {
+  const g = state;
+  if(!g) return;
+  const player = g.players[idx];
+  if(!player || player.tokens<=0) { g.bids[idx] = 0; return; }
+  const maxForPlayer = Math.min(g.maxBid, Math.max(0, player.tokens));
+  g.bids[idx] = Math.max(0, Math.min(maxForPlayer, parseInt(val)||0));
+}
+
+function finishBidding() {
+  const g = state;
+  const cardIdx = g.round;
+  const maxBid = Math.max(...g.bids);
+  let winnerIdx = g.bids.lastIndexOf(maxBid);
+  g.highestBid = Math.max(g.highestBid, maxBid);
+  g.players.forEach((p,i)=>{
+    if(i===winnerIdx && maxBid>0) {
+      p.extra.push(g.table[cardIdx]);
+      p.tokens -= maxBid;
+    }
+    p.bids.push(g.bids[i]);
+  });
+  g.table[cardIdx].revealed = true;
+  g.round++;
+  g.bids = Array(g.players.length).fill(0);
+  if(g.round < g.table.length) {
+    render();
+  } else {
+    g.phase = 'reveal';
+    render();
+  }
+}
+
+function revealResult() {
+  const g = state;
+  g.lastTransactions = [];
+  // 初始代幣快照
+  g.lastTransactions.push('初始代幣狀態：' + g.players.map(p=>`${p.name}:${p.tokens}`).join(', '));
+
+  g.players.forEach((p)=>{
+    let total = p.hand.concat(p.extra).reduce((acc,c)=>acc+c.value,0);
+    p.total = total;
+    p.busted = total>10.5;
+  });
+  let highestBid = g.highestBid;
+  let nobid = [], busted = [], lowest = [];
+  g.players.forEach((p,i)=>{
+    if(p.bids.every(b=>b===0)) nobid.push(i);
+  });
+  g.players.forEach((p,i)=>{
+    if(p.busted) busted.push(i);
+  });
+  // 找出所有未爆玩家的最高點數，該點數者為勝家（可能多位）
+  let nonBustedPlayers = g.players.map((p,i)=>({p,i})).filter(x=>!x.p.busted);
+  let winners = [];
+  if(nonBustedPlayers.length>0) {
+    const maxTotal = Math.max(...nonBustedPlayers.map(x=>x.p.total));
+    nonBustedPlayers.forEach(x=>{ if(x.p.total===maxTotal) winners.push(x.i); });
+  }
+  // 最小點數（排除爆掉者）
+  let minTotal = Math.min(...g.players.filter(p=>!p.busted).map(p=>p.total));
+  g.players.forEach((p,i)=>{
+    if(!p.busted && p.total===minTotal) lowest.push(i);
+  });
+
+  g.lastTransactions.push('偵測到勝家: ' + (winners.length>0 ? winners.map(i=>g.players[i].name).join(', ') : '無'));
+
+  // 若有贏家：先處理輸方額外付給贏家的設定（每位輸方總共付 g.extraPayAmount，平均分配給贏家）
+  if(winners.length>0 && g.extraPayEnabled){
+    // 輸方定義為非勝家者
+    const loserSet = g.players.map((_,i)=>i).filter(i=>!winners.includes(i));
+    loserSet.forEach(li=>{
+      const before = g.players[li].tokens;
+      const payTotal = Math.min(g.extraPayAmount, g.players[li].tokens);
+      if(payTotal>0){
+        g.players[li].tokens -= payTotal;
+        g.lastTransactions.push(`${g.players[li].name} 付出 ${payTotal} 給 贏家(${winners.map(i=>g.players[i].name).join(',')})`);
+        const per = Math.floor(payTotal / winners.length);
+        let rem = payTotal % winners.length;
+        winners.forEach((wi,idx)=>{
+          const add = per + (rem>0?1:0);
+          g.players[wi].tokens += add;
+          g.lastTransactions.push(`${g.players[wi].name} 收到 ${add} (由 ${g.players[li].name} 分配)`);
+          if(rem>0) rem--;
+        });
+      } else {
+        g.lastTransactions.push(`${g.players[li].name} 代幣不足，無法支付額外金額`);
+      }
+      g.lastTransactions.push(`${g.players[li].name} 支付前:${before} 支付後:${g.players[li].tokens}`);
+    });
+  }
+
+  // 不再執行原本的 bid 罰款扣款，記錄說明
+  g.lastTransactions.push('未執行 bid/busted/lowest 罰款（設定為無罰款）');
+
+  g.lastTransactions.push('最終代幣狀態：' + g.players.map(p=>`${p.name}:${p.tokens}`).join(', '));
+
+  winners.forEach(i=>g.players[i].winCount++);
+  g.phase='result';
+  g.winners=winners;
+  g.losers={nobid,busted,lowest};
+  render();
+}
+
+function nextRound() {
+  state.roundNum++;
+  startRound();
+}
+
+function gameOver() {
+  state.phase = 'gameover';
+  render();
+}
+
+function restart(){
+  document.getElementById('setup').style.display='';
+  document.getElementById('game').style.display='none';
+  state = null;
+  showHand = [];
+}
+
+// 綁定按鈕（確保 DOM 載入後才綁）
+window.addEventListener('DOMContentLoaded', ()=>{
+  document.getElementById('startBtn').onclick = startGame;
+});
+</script>
+</body>
+</html>
